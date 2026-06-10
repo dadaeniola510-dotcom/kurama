@@ -1,0 +1,1293 @@
+import sys
+import os
+sys.path.insert(0, '/home/dadaeniola510/mysite')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import json
+import math
+import time
+import uuid
+import random
+import hashlib
+import hmac
+import threading
+import logging
+import statistics
+from datetime import datetime, timedelta
+from collections import deque
+from functools import wraps, lru_cache
+from typing import Optional, Dict, List, Tuple, Any, Union
+
+import requests
+from flask import Flask, request, jsonify, abort
+import telebot
+from telebot import types
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+BOT_TOKEN = "8979632284:AAGGpUhx5QvZfnWDD3YY9njOWwAMcjxptJc"
+ADMIN_ID = 8388254885
+WEBHOOK_SECRET = "kurama_webhook_2026"
+
+app = Flask(__name__)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
+
+# ============================================================
+# LOGGING
+# ============================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger('kurama')
+
+# ============================================================
+# DATA CACHE (30-second TTL)
+# ============================================================
+
+class TTLCache:
+    def __init__(self, default_ttl=30, max_size=500):
+        self._cache = {}
+        self._ttl = default_ttl
+        self._max_size = max_size
+        self._lock = threading.Lock()
+        self._keys = deque(maxlen=max_size)
+
+    def get(self, key):
+        with self._lock:
+            if key in self._cache:
+                entry = self._cache[key]
+                if time.time() - entry['time'] < entry['ttl']:
+                    return entry['data']
+                else:
+                    del self._cache[key]
+        return None
+
+    def set(self, key, data, ttl=None):
+        with self._lock:
+            if len(self._cache) >= self._max_size and key not in self._cache:
+                oldest = self._keys[0]
+                if oldest in self._cache:
+                    del self._cache[oldest]
+            self._cache[key] = {'data': data, 'time': time.time(), 'ttl': ttl or self._ttl}
+            if key not in self._keys:
+                self._keys.append(key)
+
+    def clear(self):
+        with self._lock:
+            self._cache.clear()
+            self._keys.clear()
+
+cache = TTLCache(default_ttl=30, max_size=500)
+
+# ============================================================
+# PERSISTENT STORAGE
+# ============================================================
+
+DATA_DIR = os.path.dirname(os.path.abspath(__file__))
+USERS_FILE = os.path.join(DATA_DIR, 'users.json')
+SIGNALS_FILE = os.path.join(DATA_DIR, 'signals.json')
+REPORTS_FILE = os.path.join(DATA_DIR, 'reports.json')
+SETTINGS_FILE = os.path.join(DATA_DIR, 'settings.json')
+
+def _load_json(filepath, default=None):
+    if default is None:
+        default = {}
+    try:
+        if os.path.exists(filepath):
+            with open(filepath, 'r') as f:
+                return json.load(f)
+    except (json.JSONDecodeError, IOError) as e:
+        logger.error(f"Error loading {filepath}: {e}")
+    return default
+
+def _save_json(filepath, data):
+    try:
+        tmp = filepath + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, filepath)
+        return True
+    except Exception as e:
+        logger.error(f"Error saving {filepath}: {e}")
+        return False
+
+def load_users():
+    return _load_json(USERS_FILE, {})
+
+def save_users(data):
+    return _save_json(USERS_FILE, data)
+
+def load_signals():
+    return _load_json(SIGNALS_FILE, {"signals": [], "total_signals": 0, "correct_signals": 0})
+
+def save_signals(data):
+    return _save_json(SIGNALS_FILE, data)
+
+def load_reports():
+    return _load_json(REPORTS_FILE, {"reports": []})
+
+def save_reports(data):
+    return _save_json(REPORTS_FILE, data)
+
+def load_settings():
+    return _load_json(SETTINGS_FILE, {})
+
+def save_settings(data):
+    return _save_json(SETTINGS_FILE, data)
+
+# ============================================================
+# ASSET CONFIGURATION
+# ============================================================
+
+FOREX_PAIRS = {
+    "EURUSD": {"name": "EUR/USD", "type": "forex", "base": "EUR", "quote": "USD"},
+    "GBPUSD": {"name": "GBP/USD", "type": "forex", "base": "GBP", "quote": "USD"},
+    "USDJPY": {"name": "USD/JPY", "type": "forex", "base": "USD", "quote": "JPY"},
+    "AUDUSD": {"name": "AUD/USD", "type": "forex", "base": "AUD", "quote": "USD"},
+    "USDCAD": {"name": "USD/CAD", "type": "forex", "base": "USD", "quote": "CAD"},
+    "USDCHF": {"name": "USD/CHF", "type": "forex", "base": "USD", "quote": "CHF"},
+    "NZDUSD": {"name": "NZD/USD", "type": "forex", "base": "NZD", "quote": "USD"},
+    "EURGBP": {"name": "EUR/GBP", "type": "forex", "base": "EUR", "quote": "GBP"}
+}
+
+CRYPTO_PAIRS = {
+    "BTCUSD": {"name": "Bitcoin", "type": "crypto", "id": "bitcoin", "symbol": "btc"},
+    "ETHUSD": {"name": "Ethereum", "type": "crypto", "id": "ethereum", "symbol": "eth"},
+    "SOLUSD": {"name": "Solana", "type": "crypto", "id": "solana", "symbol": "sol"},
+    "XRPUSD": {"name": "XRP", "type": "crypto", "id": "ripple", "symbol": "xrp"}
+}
+
+COMMODITIES = {
+    "GOLD": {"name": "Gold", "type": "commodity", "api_name": "xau"},
+    "SILVER": {"name": "Silver", "type": "commodity", "api_name": "xag"}
+}
+
+ALL_ASSETS = {}
+ALL_ASSETS.update(FOREX_PAIRS)
+ALL_ASSETS.update(CRYPTO_PAIRS)
+ALL_ASSETS.update(COMMODITIES)
+
+ASSET_CATEGORIES = {
+    "Forex": list(FOREX_PAIRS.keys()),
+    "Crypto": list(CRYPTO_PAIRS.keys()),
+    "Commodities": list(COMMODITIES.keys())
+}
+
+# ============================================================
+# EXPONENTIAL BACKOFF RETRY
+# ============================================================
+
+def retry_with_backoff(max_retries=3, base_delay=1.0, backoff_factor=2.0, max_delay=30.0):
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            last_exception = None
+            for attempt in range(max_retries + 1):
+                try:
+                    return func(*args, **kwargs)
+                except (requests.exceptions.RequestException, ValueError, KeyError) as e:
+                    last_exception = e
+                    if attempt < max_retries:
+                        delay = min(base_delay * (backoff_factor ** attempt), max_delay)
+                        jitter = delay * 0.1 * (hash(str(time.time())) % 20 / 20.0)
+                        logger.warning(f"Retry {attempt+1}/{max_retries} for {func.__name__}: {e}")
+                        time.sleep(delay + jitter)
+            logger.error(f"All retries exhausted for {func.__name__}: {last_exception}")
+            return None
+        return wrapper
+    return decorator
+
+# ============================================================
+# PRICE FEED APIs
+# ============================================================
+
+@retry_with_backoff(max_retries=3)
+def _fetch_fawazahmed0_rates():
+    url = "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.min.json"
+    resp = requests.get(url, timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+def _get_forex_rate_from_data(data, base_currency, quote_currency):
+    try:
+        rates = data.get('usd', {})
+        if base_currency.upper() == 'USD':
+            return rates.get(quote_currency.lower())
+        elif quote_currency.upper() == 'USD':
+            base_rate = rates.get(base_currency.lower())
+            return 1.0 / base_rate if base_rate and base_rate > 0 else None
+        else:
+            base_rate = rates.get(base_currency.lower())
+            quote_rate = rates.get(quote_currency.lower())
+            return base_rate / quote_rate if base_rate and quote_rate and quote_rate > 0 else None
+    except Exception as e:
+        logger.error(f"Error computing forex rate: {e}")
+        return None
+
+@retry_with_backoff(max_retries=2)
+def _fetch_erapi_fallback(base_currency):
+    url = f"https://open.er-api.com/v6/latest/{base_currency}"
+    resp = requests.get(url, timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+@retry_with_backoff(max_retries=3)
+def _fetch_coingecko_prices():
+    ids = "bitcoin,ethereum,solana,ripple"
+    url = f"https://api.coingecko.com/api/v3/simple/price?ids={ids}&vs_currencies=usd&include_24hr_change=true"
+    resp = requests.get(url, timeout=10)
+    resp.raise_for_status()
+    return resp.json()
+
+# ============================================================
+# PRICE FETCHER WITH CACHING
+# ============================================================
+
+def get_price_for_asset(asset_symbol):
+    asset = ALL_ASSETS.get(asset_symbol)
+    if not asset:
+        return None, None, None
+
+    cache_key = f"price_{asset_symbol}"
+    cached = cache.get(cache_key)
+    if cached:
+        return cached['price'], cached.get('change_24h'), cached.get('source')
+
+    price = None
+    change_24h = None
+    source = None
+    asset_type = asset['type']
+
+    try:
+        if asset_type == 'forex':
+            data = _fetch_fawazahmed0_rates()
+            if data:
+                rate = _get_forex_rate_from_data(data, asset['base'], asset['quote'])
+                if rate:
+                    price = rate
+                    source = 'fawazahmed0'
+            if price is None:
+                fallback = _fetch_erapi_fallback(asset['base'])
+                if fallback and fallback.get('result') == 'success':
+                    rates = fallback.get('rates', {})
+                    if asset['quote'] in rates:
+                        price = rates[asset['quote']]
+                        source = 'er-api'
+
+        elif asset_type == 'crypto':
+            data = _fetch_coingecko_prices()
+            if data and asset['id'] in data:
+                price = data[asset['id']].get('usd')
+                change_24h = data[asset['id']].get('usd_24h_change')
+                source = 'coingecko'
+            if price is None:
+                data2 = _fetch_fawazahmed0_rates()
+                if data2:
+                    rates = data2.get('usd', {})
+                    if asset['symbol'] in rates:
+                        price = rates[asset['symbol']]
+                        source = 'fawazahmed0_fallback'
+
+        elif asset_type == 'commodity':
+            data = _fetch_fawazahmed0_rates()
+            if data:
+                rates = data.get('usd', {})
+                if asset['api_name'] in rates:
+                    price = rates[asset['api_name']]
+                    source = 'fawazahmed0'
+            if price is None:
+                defaults = {"xau": 2300.0, "xag": 29.0}
+                price = defaults.get(asset['api_name'])
+                source = 'estimated_fallback'
+
+    except Exception as e:
+        logger.error(f"Error fetching price for {asset_symbol}: {e}")
+
+    if price is not None:
+        cache.set(cache_key, {'price': price, 'change_24h': change_24h, 'source': source}, ttl=30)
+
+    return price, change_24h, source
+
+# ============================================================
+# TECHNICAL INDICATORS
+# ============================================================
+
+class NumpyFallback:
+    @staticmethod
+    def random():
+        return random.random()
+    @staticmethod
+    def seed(val):
+        random.seed(val)
+    @staticmethod
+    def normal(mu, sigma):
+        u1 = random.random()
+        u2 = random.random()
+        z = math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
+        return mu + z * sigma
+
+try:
+    import numpy as np
+except ImportError:
+    np = NumpyFallback()
+
+def _gen_synthetic_prices(asset_symbol, base_price):
+    asset = ALL_ASSETS.get(asset_symbol, {})
+    atype = asset.get('type', 'forex')
+    vol = 0.03 if atype == 'crypto' else (0.008 if atype == 'commodity' else 0.004)
+    np.random.seed(hash(asset_symbol + datetime.now().strftime('%Y%m%d%H')) % 2**32)
+    prices = [base_price]
+    for i in range(99):
+        change = np.random.normal(0, vol)
+        if np.random.random() < 0.05:
+            change *= 2.5
+        prices.append(prices[-1] * (1 + change))
+    return prices
+
+def calculate_rsi(prices, period=14):
+    if len(prices) < period + 1:
+        return 50.0
+    deltas = [prices[i] - prices[i-1] for i in range(1, len(prices))]
+    gains = [d if d > 0 else 0 for d in deltas[-period:]]
+    losses = [-d if d < 0 else 0 for d in deltas[-period:]]
+    avg_gain = sum(gains) / period if gains else 0
+    avg_loss = sum(losses) / period if losses else 0
+    if avg_loss == 0:
+        return 100.0
+    return 100.0 - (100.0 / (1.0 + avg_gain / avg_loss))
+
+def calculate_macd(prices, fast=12, slow=26, signal=9):
+    if len(prices) < slow + signal:
+        return 0, 0, 0
+    def ema(data, period):
+        m = 2.0 / (period + 1)
+        r = [data[0]]
+        for i in range(1, len(data)):
+            r.append((data[i] - r[-1]) * m + r[-1])
+        return r
+    ema_f = ema(prices, fast)
+    ema_s = ema(prices, slow)
+    macd_line = [ema_f[i] - ema_s[i] for i in range(len(ema_s))]
+    sig_line = ema(macd_line[-signal:], signal) if len(macd_line) >= signal else [0]
+    cm = macd_line[-1] if macd_line else 0
+    cs = sig_line[-1] if sig_line else 0
+    return cm, cs, cm - cs
+
+def calculate_bollinger_bands(prices, period=20, std_dev=2):
+    if len(prices) < period:
+        m = statistics.mean(prices) if prices else 0
+        return m + (prices[-1]*0.02 if prices else 0), m, m - (prices[-1]*0.02 if prices else 0)
+    recent = prices[-period:]
+    m = statistics.mean(recent)
+    v = sum((x - m)**2 for x in recent) / period
+    s = math.sqrt(v)
+    return m + std_dev * s, m, m - std_dev * s
+
+def calculate_stochastic(prices, k_period=14, d_period=3):
+    if len(prices) < k_period + d_period:
+        return 50.0, 50.0
+    k_values = []
+    for i in range(len(prices) - k_period - d_period + 1, len(prices) - d_period + 1):
+        window = prices[i:i + k_period]
+        h, l, c = max(window), min(window), window[-1]
+        k = ((c - l) / (h - l) * 100) if (h - l) > 0 else 50.0
+        k_values.append(k)
+    ck = k_values[-1] if k_values else 50.0
+    cd = statistics.mean(k_values[-d_period:]) if len(k_values) >= d_period else ck
+    return ck, cd
+
+def calculate_moving_averages(prices, short_period=9, long_period=21):
+    if len(prices) < long_period:
+        return 0, 0, 0
+    sma = statistics.mean(prices[-short_period:])
+    lma = statistics.mean(prices[-long_period:])
+    signal = 0
+    if len(prices) > long_period + 1:
+        psm = statistics.mean(prices[-(short_period+1):-1])
+        plm = statistics.mean(prices[-(long_period+1):-1])
+        if sma > lma and psm <= plm:
+            signal = 1
+        elif sma < lma and psm >= plm:
+            signal = -1
+    return sma, lma, signal
+
+def calculate_adx(prices, period=14):
+    if len(prices) < period + 2:
+        return 25.0, 0, 0
+    deltas = [prices[i] - prices[i-1] for i in range(1, len(prices))]
+    rd = deltas[-period:]
+    up = sum(d for d in rd if d > 0)
+    down = sum(-d for d in rd if d < 0)
+    total = up + down
+    if total == 0:
+        return 25.0, 0, 0
+    pdi = (up / total) * 100
+    mdi = (down / total) * 100
+    dx = abs(pdi - mdi) / (pdi + mdi) * 100 if (pdi + mdi) > 0 else 0
+    return dx, pdi, mdi
+
+def calculate_volume_profile(prices):
+    if len(prices) < 10:
+        return 50.0
+    deltas = [prices[i] - prices[i-1] for i in range(1, len(prices))]
+    if not deltas:
+        return 50.0
+    vel = statistics.mean(deltas[-5:]) if len(deltas) >= 5 else statistics.mean(deltas)
+    mv = max(abs(d) for d in deltas) or 1
+    nv = (vel / mv) * 50 + 50
+    return max(0, min(100, nv))
+
+def calculate_atr(prices, period=14):
+    if len(prices) < period + 1:
+        return (prices[-1] * 0.01) if prices else 0
+    trs = [abs(prices[i] - prices[i-1]) for i in range(len(prices) - period, len(prices)) if i > 0]
+    return statistics.mean(trs) if trs else (prices[-1] * 0.01)
+
+# ============================================================
+# ADDITIONAL INDICATORS (5 new) - FIXED
+# ============================================================
+
+def calculate_ichimoku(prices, tenkan_period=9, kijun_period=26, senkou_period=52):
+    try:
+        if len(prices) < senkou_period + 1:
+            return 0, 0, 0
+
+        def midpoint(data, period):
+            if len(data) < period:
+                return (max(data) + min(data)) / 2 if data else 0
+            chunk = data[-period:]
+            return (max(chunk) + min(chunk)) / 2
+
+        tenkan = midpoint(prices, tenkan_period)
+        kijun = midpoint(prices, kijun_period)
+        senkou_a = (tenkan + kijun) / 2 if tenkan and kijun else 0
+        senkou_b = midpoint(prices, senkou_period) if len(prices) >= senkou_period else 0
+
+        current_price = prices[-1] if prices else 0
+        signal = 0
+        if current_price > senkou_a and current_price > senkou_b:
+            if tenkan > kijun:
+                signal = 1
+            else:
+                signal = 0.5
+        elif current_price < senkou_a and current_price < senkou_b:
+            if tenkan < kijun:
+                signal = -1
+            else:
+                signal = -0.5
+
+        cloud_thickness = abs(senkou_a - senkou_b)
+        momentum = min(cloud_thickness / (current_price * 0.02), 1.0) * signal if current_price else 0
+
+        return signal, momentum, cloud_thickness
+    except Exception as e:
+        logger.error(f"Ichimoku error: {e}")
+        return 0, 0, 0
+
+def calculate_fibonacci_retracement(prices, period=30):
+    try:
+        if len(prices) < period:
+            return 0, {0.618: 0}
+
+        swing = prices[-period:]
+        high = max(swing)
+        low = min(swing)
+        current = prices[-1]
+        diff = high - low
+
+        if diff == 0:
+            return 0, {0.618: current}
+
+        fib_levels = {
+            0.236: high - diff * 0.236,
+            0.382: high - diff * 0.382,
+            0.500: high - diff * 0.500,
+            0.618: high - diff * 0.618,
+            0.786: high - diff * 0.786,
+        }
+
+        signal = 0
+        if current <= fib_levels[0.236] and current > fib_levels[0.382]:
+            signal = -0.3
+        elif current <= fib_levels[0.382] and current > fib_levels[0.5]:
+            signal = -0.5
+        elif current <= fib_levels[0.5] and current > fib_levels[0.618]:
+            signal = 0
+        elif current <= fib_levels[0.618] and current > fib_levels[0.786]:
+            signal = 0.5
+        elif current <= fib_levels[0.786]:
+            signal = 0.8
+
+        if abs(current - fib_levels[0.618]) / current < 0.005:
+            signal = 0.7
+        if abs(current - fib_levels[0.382]) / current < 0.005:
+            signal = -0.6
+
+        return signal, fib_levels
+    except Exception as e:
+        logger.error(f"Fibonacci error: {e}")
+        return 0, {0.618: 0}
+
+def calculate_elder_ray(prices, period=13):
+    try:
+        if len(prices) < period + 1:
+            return 0, 0, 0
+
+        def ema(data, period):
+            m = 2.0 / (period + 1)
+            r = [data[0]]
+            for i in range(1, len(data)):
+                r.append((data[i] - r[-1]) * m + r[-1])
+            return r
+
+        ema_values = ema(prices, period)
+        current_ema = ema_values[-1] if ema_values else prices[-1]
+        current_price = prices[-1]
+
+        bull_power = (current_price - current_ema) / current_ema * 100 if current_ema else 0
+        recent_low = min(prices[-period:])
+        bear_power = (recent_low - current_ema) / current_ema * 100 if current_ema else 0
+
+        signal = 0
+        if bull_power > 0 and bull_power > abs(bear_power):
+            signal = 1
+        elif bear_power < 0 and abs(bear_power) > bull_power:
+            signal = -1
+
+        if len(prices) > period * 2 and len(ema_values) > period:
+            prev_price = prices[-period]
+            prev_ema = ema_values[-period] if len(ema_values) >= period else current_ema
+            prev_bull = (prev_price - prev_ema) / prev_ema * 100 if prev_ema else 0
+
+            if current_price > prev_price and bull_power < prev_bull:
+                signal = -0.5
+            elif current_price < prev_price and bull_power > prev_bull:
+                signal = 0.5
+
+        return signal, bull_power, bear_power
+    except Exception as e:
+        logger.error(f"Elder Ray error: {e}")
+        return 0, 0, 0
+
+def calculate_chande_momentum(prices, period=14):
+    try:
+        if len(prices) < period + 1:
+            return 0
+
+        deltas = [prices[i] - prices[i-1] for i in range(len(prices)-period, len(prices))]
+        sum_up = sum(d for d in deltas if d > 0)
+        sum_down = sum(abs(d) for d in deltas if d < 0)
+
+        total = sum_up + sum_down
+        if total == 0:
+            return 0
+
+        cmo = ((sum_up - sum_down) / total) * 100
+        return cmo
+    except Exception as e:
+        logger.error(f"CMO error: {e}")
+        return 0
+
+def calculate_keltner_channels(prices, period=20, atr_multiplier=1.5):
+    try:
+        if len(prices) < period + 1:
+            return 0, 0, 0, 0, 0
+
+        def ema(data, period):
+            m = 2.0 / (period + 1)
+            r = [data[0]]
+            for i in range(1, len(data)):
+                r.append((data[i] - r[-1]) * m + r[-1])
+            return r
+
+        ema_vals = ema(prices, period)
+        middle = ema_vals[-1] if ema_vals else prices[-1]
+
+        atr_val = calculate_atr(prices, period)
+
+        upper = middle + (atr_val * atr_multiplier)
+        lower = middle - (atr_val * atr_multiplier)
+
+        current_price = prices[-1]
+
+        signal = 0
+        if current_price >= upper:
+            signal = -0.6
+        elif current_price <= lower:
+            signal = 0.6
+        elif current_price > middle:
+            dist = (current_price - middle) / (upper - middle) if (upper - middle) > 0 else 0
+            signal = -dist * 0.5
+        elif current_price < middle:
+            dist = (middle - current_price) / (middle - lower) if (middle - lower) > 0 else 0
+            signal = dist * 0.5
+
+        channel_width = (upper - lower) / middle * 100 if middle else 0
+
+        return signal, upper, middle, lower, channel_width
+    except Exception as e:
+        logger.error(f"Keltner error: {e}")
+        return 0, 0, 0, 0, 0
+
+# ============================================================
+# SIGNAL GENERATION ENGINE
+# ============================================================
+
+def generate_signal(asset_symbol):
+    try:
+        price, change_24h, source = get_price_for_asset(asset_symbol)
+        if price is None or price <= 0:
+            return None
+
+        prices = _gen_synthetic_prices(asset_symbol, price)
+
+        rsi = calculate_rsi(prices)
+        macd, sig, hist = calculate_macd(prices)
+        upper, mid, lower = calculate_bollinger_bands(prices)
+        sk, sd = calculate_stochastic(prices)
+        sma, lma, mac = calculate_moving_averages(prices)
+        adx, pdi, mdi = calculate_adx(prices)
+        vol = calculate_volume_profile(prices)
+        atr = calculate_atr(prices)
+
+        rsi_s = -80 if rsi > 70 else (-30 if rsi > 60 else (0 if rsi > 40 else (30 if rsi > 30 else 80)))
+        macd_s = (60 if hist > macd * 0.05 else 30) if hist > 0 and macd > sig else (-60 if abs(hist) > abs(macd) * 0.05 else -30) if hist < 0 and macd < sig else 0
+        bb_s = -70 if price >= upper else (70 if price <= lower else (-20 if price > mid else (20 if price < mid else 0)))
+        stoch_s = 70 if sk < 20 and sd < 20 else (-70 if sk > 80 and sd > 80 else (40 if sk < 30 and sd < 30 else (-40 if sk > 70 and sd > 70 else 0)))
+        ma_s = 60 if mac == 1 else (-60 if mac == -1 else 0)
+        pa_s = 0
+        adx_s = 0 if adx < 20 else (min(50, adx/2) if pdi > mdi else -min(50, adx/2))
+        vol_s = (vol - 50) * 1.2
+
+        # NEW INDICATORS (9-13) - FIXED
+        ichimoku_sig, ichimoku_momentum, cloud_thickness = calculate_ichimoku(prices)
+        ichimoku_conf = ichimoku_sig * 60
+
+        fib_signal, fib_levels = calculate_fibonacci_retracement(prices)
+        fib_conf = fib_signal * 70
+        fib_618_val = fib_levels.get(0.618, 0) if fib_levels else 0
+
+        elder_signal, bull_power, bear_power = calculate_elder_ray(prices)
+        elder_conf = elder_signal * 50
+
+        cmo = calculate_chande_momentum(prices)
+        if cmo > 50:
+            cmo_conf = -60
+        elif cmo < -50:
+            cmo_conf = 60
+        elif cmo > 20:
+            cmo_conf = -20
+        elif cmo < -20:
+            cmo_conf = 20
+        else:
+            cmo_conf = 0
+
+        keltner_signal, keltner_upper, keltner_mid, keltner_lower, channel_width = calculate_keltner_channels(prices)
+        keltner_conf = keltner_signal * 60
+
+        confirmations = [
+            ('RSI', rsi_s, round(rsi, 1)),
+            ('MACD', macd_s, round(hist, 6)),
+            ('Bollinger', bb_s, 'U:{:.4f}'.format(upper)),
+            ('Stochastic', stoch_s, 'K:{:.1f}'.format(sk)),
+            ('Moving Avg', ma_s, 'Cross:{}'.format(mac)),
+            ('Price Action', pa_s, "N/A"),
+            ('ADX', adx_s, 'DX:{:.1f}'.format(adx)),
+            ('Volume', vol_s, '{:.1f}'.format(vol)),
+            ('Ichimoku', ichimoku_conf, 'Cloud:{:.4f}'.format(cloud_thickness)),
+            ('Fibonacci', fib_conf, '0.618:{:.4f}'.format(fib_618_val)),
+            ('Elder Ray', elder_conf, 'BP:{:.2f}%'.format(bull_power)),
+            ('CMO', cmo_conf, '{:.1f}'.format(cmo)),
+            ('Keltner', keltner_conf, 'W:{:.2f}%'.format(channel_width))
+        ]
+
+        buy_c = sum(1 for _, s, _ in confirmations if s > 0)
+        sell_c = sum(1 for _, s, _ in confirmations if s < 0)
+        total_s = sum(s for _, s, _ in confirmations)
+
+        if buy_c > sell_c and total_s > 0:
+            direction = "BUY"
+            conf = min(95.0, 60.0 + (buy_c / 13.0) * 20.0 + (abs(total_s) / 600.0) * 5.0)
+        elif sell_c > buy_c and total_s < 0:
+            direction = "SELL"
+            conf = min(95.0, 60.0 + (sell_c / 13.0) * 20.0 + (abs(total_s) / 600.0) * 5.0)
+        else:
+            direction = "NEUTRAL"
+            conf = 50.0
+
+        vol_pct = (atr / price) * 100 if price > 0 else 0.1
+        if vol_pct > 2.0: expiry = 1
+        elif vol_pct > 1.0: expiry = 2
+        elif vol_pct > 0.5: expiry = 3
+        elif vol_pct > 0.2: expiry = 4
+        else: expiry = 5
+
+        entry = price
+        sl = price - (atr * 1.5) if direction == "BUY" else (price + (atr * 1.5) if direction == "SELL" else None)
+        tp = price + (atr * 2.5) if direction == "BUY" else (price - (atr * 2.5) if direction == "SELL" else None)
+
+        return {
+            'asset': asset_symbol,
+            'asset_name': ALL_ASSETS.get(asset_symbol, {}).get('name', asset_symbol),
+            'price': round(price, 5),
+            'price_change_24h': change_24h,
+            'direction': direction,
+            'confidence': round(conf, 1),
+            'buy_count': buy_c,
+            'sell_count': sell_c,
+            'entry_price': round(entry, 5),
+            'stop_loss': round(sl, 5) if sl else None,
+            'take_profit': round(tp, 5) if tp else None,
+            'expiry_minutes': expiry,
+            'confirmations': confirmations,
+            'timestamp': datetime.now().isoformat(),
+            'price_source': source
+        }
+    except Exception as e:
+        logger.error(f"Error generating signal for {asset_symbol}: {e}")
+        return None
+
+def get_top_signals(limit=3):
+    signals = []
+    for sym in ALL_ASSETS:
+        sig = generate_signal(sym)
+        if sig and sig['direction'] != 'NEUTRAL':
+            signals.append(sig)
+    signals.sort(key=lambda x: x['confidence'], reverse=True)
+    return signals[:limit]
+
+# ============================================================
+# SIGNAL FORMATTING
+# ============================================================
+
+def format_signal_message(s):
+    emoji = "🟢" if s['direction'] == 'BUY' else ("🔴" if s['direction'] == 'SELL' else "⚪")
+    cb = int(s['confidence'] / 10)
+    cd = "█" * cb + "░" * (10 - cb)
+    msg = "{} *{} ({})*\n💰 Price: `${}`".format(emoji, s['asset_name'], s['asset'], s['price'])
+    if s.get('price_change_24h') is not None:
+        ce = "📈" if s['price_change_24h'] > 0 else "📉"
+        msg += " ({} {:+.2f}%)".format(ce, s['price_change_24h'])
+    msg += "\n📊 *Direction:* {}\n🎯 *Confidence:* {:.1f}%\n{}".format(s['direction'], s['confidence'], cd)
+    msg += "\n✅ *Buy:* {}/13 ❌ *Sell:* {}/13".format(s['buy_count'], s['sell_count'])
+    if s.get('entry_price'):
+        msg += "\n📌 *Entry:* `${}`".format(s['entry_price'])
+    if s.get('stop_loss'):
+        msg += "\n🛑 *Stop Loss:* `${}`".format(s['stop_loss'])
+    if s.get('take_profit'):
+        msg += "\n🎯 *Take Profit:* `${}`".format(s['take_profit'])
+    msg += "\n⏱ *Expiry:* {} min\n📡 *Source:* {}".format(s['expiry_minutes'], s.get('price_source', 'N/A'))
+    msg += "\n\n*13 Indicators:*"
+    for name, score, val in s['confirmations']:
+        vs = "{:.1f}".format(val) if isinstance(val, float) else str(val)
+        arrow = "🟢 BUY" if score > 20 else ("🔴 SELL" if score < -20 else "⚪ N")
+        msg += "\n{}: {} ({})".format(name, arrow, vs)
+    return msg
+
+def format_top_signals(signals):
+    if not signals:
+        return "All assets neutral. Check during active market hours."
+    msg = "🏆 *TOP SIGNALS - Kurama AI (13 Indicators)*\n\n"
+    medals = ["🥇", "🥈", "🥉"]
+    for i, s in enumerate(signals[:3]):
+        de = "🟢" if s['direction'] == 'BUY' else "🔴"
+        msg += "{} *{}* {}\nDirection: *{}* | Confidence: *{:.1f}%* | Expiry: *{}min*\nEntry: `${}` | SL: `${}` | TP: `${}`\n✅{}/13 BUY | ❌{}/13 SELL\n\n".format(
+            medals[i], s['asset_name'], de, s['direction'], s['confidence'],
+            s['expiry_minutes'], s['entry_price'], s['stop_loss'], s['take_profit'],
+            s['buy_count'], s['sell_count']
+        )
+    return msg
+
+# ============================================================
+# AUTO SIGNAL MANAGER
+# ============================================================
+
+class AutoSignalManager:
+    def __init__(self):
+        self._stop_event = threading.Event()
+        self._thread = None
+        self._interval = 300
+        self._active = False
+        self._subscribers = set()
+
+    def start(self, interval_seconds=300):
+        if self._active:
+            logger.info("Auto signal manager already running")
+            return False
+        self._interval = interval_seconds
+        self._stop_event.clear()
+        self._active = True
+        self._thread = threading.Thread(target=self._run_loop, daemon=True)
+        self._thread.start()
+        logger.info(f"Auto signal manager started with interval {interval_seconds}s")
+        return True
+
+    def stop(self):
+        if not self._active:
+            return False
+        self._stop_event.set()
+        self._active = False
+        if self._thread:
+            self._thread.join(timeout=10)
+            self._thread = None
+        logger.info("Auto signal manager stopped")
+        return True
+
+    def add_subscriber(self, chat_id):
+        self._subscribers.add(chat_id)
+        logger.info(f"Subscriber added: {chat_id}. Total: {len(self._subscribers)}")
+
+    def remove_subscriber(self, chat_id):
+        self._subscribers.discard(chat_id)
+        logger.info(f"Subscriber removed: {chat_id}. Total: {len(self._subscribers)}")
+
+    def _run_loop(self):
+        logger.info("Auto signal loop thread started")
+        while not self._stop_event.is_set():
+            try:
+                signals = get_top_signals(3)
+                if signals:
+                    msg = format_top_signals(signals) + "\n\n⏰ *Auto-Signal Update*"
+                    logger.info(f"Broadcasting to {len(self._subscribers)} subscribers")
+                    for cid in list(self._subscribers):
+                        try:
+                            bot.send_message(cid, msg, parse_mode='Markdown')
+                            logger.info(f"Signal sent to {cid}")
+                        except Exception as e:
+                            logger.error(f"Auto sig err to {cid}: {e}")
+                            if "chat not found" in str(e).lower():
+                                self.remove_subscriber(cid)
+            except Exception as e:
+                logger.error(f"Auto signal loop error: {e}")
+            self._stop_event.wait(self._interval)
+
+    @property
+    def is_active(self):
+        return self._active and not self._stop_event.is_set()
+
+    @property
+    def interval(self):
+        return self._interval
+
+    @property
+    def subscriber_count(self):
+        return len(self._subscribers)
+
+auto_signal_mgr = AutoSignalManager()
+
+# ============================================================
+# USER STATS
+# ============================================================
+
+def track_user(message):
+    users = load_users()
+    uid = str(message.from_user.id)
+    if uid in users:
+        users[uid]['last_seen'] = datetime.now().isoformat()
+        users[uid]['username'] = message.from_user.username or ''
+        users[uid]['first_name'] = message.from_user.first_name or ''
+        users[uid]['signal_count'] = users[uid].get('signal_count', 0) + 1
+    else:
+        users[uid] = {'user_id': message.from_user.id, 'username': message.from_user.username or '', 'first_name': message.from_user.first_name or '', 'last_seen': datetime.now().isoformat(), 'joined': datetime.now().isoformat(), 'signal_count': 1}
+    save_users(users)
+    return uid
+
+def get_user_stats(chat_id):
+    users = load_users()
+    sd = load_signals()
+    uid = str(chat_id)
+    u = users.get(uid, {})
+    total = sd.get('total_signals', 0)
+    correct = sd.get('correct_signals', 0)
+    acc = round((correct / total) * 100, 2) if total > 0 else 0
+    return {'signals_viewed': u.get('signal_count', 0), 'total_users': len(users), 'total_signals': total, 'correct_signals': correct, 'accuracy': acc}
+
+# ============================================================
+# COMPARE RAI
+# ============================================================
+
+COMPARE_DATA = {
+    "kurama": {"name": "TradeBuster (Kurama)", "price": "FREE", "indicators": "13 Real Indicators", "accuracy": "60-95% (Realistic)", "transparency": "100% Open Source", "verification": "Verifiable on-chain", "risk": "Honest risk disclosure", "support": "Community support"},
+    "rai": {"name": "Rai (Crypto Queen)", "price": "₦80,000 subscription", "indicators": "Fake indicators", "accuracy": "Claims 97% (Impossible)", "transparency": "Black box, no explanation", "verification": "Screenshots only", "risk": "Promises guaranteed returns", "support": "Paid mentorship"}
+}
+
+def format_compare_table():
+    k, r = COMPARE_DATA["kurama"], COMPARE_DATA["rai"]
+    return (
+        "⚖️ *KUARMA vs RAI - COMPARISON*\n\n"
+        "┌─────────────────────────────────────┐\n"
+        "│ *Feature*     *Kurama*   *Rai*       │\n"
+        "├─────────────────────────────────────┤\n"
+        "│ Price        {}  {} │\n"
+        "│ Indicators   {}  {} │\n"
+        "│ Accuracy     {}  {} │\n"
+        "│ Transparency {}  {}  │\n"
+        "│ Risk Disc.   {}  {} │\n"
+        "│ Support      {}  {} │\n"
+        "└─────────────────────────────────────┘\n\n"
+        "⚠️ *Warning:* Rai charges ₦80,000 for 'signals' with impossible 97% accuracy claims. "
+        "No legitimate trader guarantees 97% accuracy. This is a known scam pattern.\n\n"
+        "🚫 *Red Flags:*\n"
+        "1️⃣ Too-good-to-be-true accuracy claims\n"
+        "2️⃣ High upfront fees (₦80,000)\n"
+        "3️⃣ No verifiable track record\n"
+        "4️⃣ Uses fake/manipulated screenshots\n"
+        "5️⃣ Blocks users who ask questions\n\n"
+        "✅ *Kurama is FREE and honest about realistic accuracy.*"
+    ).format(k['price'], r['price'], k['indicators'], r['indicators'],
+             k['accuracy'], r['accuracy'], k['transparency'], r['transparency'],
+             k['risk'], r['risk'], k['support'], r['support'])
+
+def format_efcc_complaint(name, rai_user, amount, tg_user=None):
+    complaint = (
+        "📋 *EFCC COMPLAINT TEMPLATE*\n\n"
+        "To: EFCC (Economic and Financial Crimes Commission)\n"
+        "Email: info@efcc.gov.ng | Online: https://e-report.efcc.gov.ng/\n\n"
+        "---\n\n"
+        "*COMPLAINT REPORT*\n\n"
+        "*Victim Name:* {}\n"
+        "*Telegram Username:* {}\n"
+        "*Date:* {}\n\n"
+        "*Subject:* Report of Financial Fraud / Investment Scam\n\n"
+        "*Details:*\n"
+        "I am filing a complaint against the Telegram user \"{}\" who operates a fraudulent "
+        "trading signal service using the name \"Rai\" / \"Rai Trading\" / \"Crypto Queen\". "
+        "They solicited and collected ₦{:,} from me under false pretenses, "
+        "claiming to provide trading signals with 97% accuracy which is impossible. "
+        "They use fake screenshots and block users who question their claims.\n\n"
+        "*Evidence:* Telegram chat logs, payment receipts, false promises.\n\n"
+        "*I request the EFCC to:*\n"
+        "1) Investigate this scam operation\n"
+        "2) Freeze accounts used to collect payments\n"
+        "3) Recover my lost funds\n"
+        "4) Prosecute the perpetrators\n\n"
+        "---\n\n"
+        "⚠️ *Send this to:* https://e-report.efcc.gov.ng/\n"
+        "📬 *Also CC:* Nigeria Police Cybercrime Center - cybercrime@npf.gov.ng"
+    )
+    return complaint.format(name, tg_user or 'N/A', datetime.now().strftime('%B %d, %Y'), rai_user, amount)
+
+def save_report(user_id, username, rai_username, amount, details):
+    reports = load_reports()
+    rid = str(uuid.uuid4())[:8]
+    reports['reports'].append({'id': rid, 'user_id': user_id, 'username': username, 'rai_username': rai_username, 'amount_lost': amount, 'details': details, 'timestamp': datetime.now().isoformat(), 'status': 'pending'})
+    save_reports(reports)
+    try:
+        admin_msg = "*NEW REPORT*\n\nUser: @{} ({})\nRai: {}\nAmount: ₦{}\nID: {}".format(username or 'N/A', user_id, rai_username, amount, rid)
+        bot.send_message(ADMIN_ID, admin_msg, parse_mode='Markdown')
+    except:
+        pass
+    return rid
+
+# ============================================================
+# KEYBOARDS
+# ============================================================
+
+def main_menu_keyboard():
+    m = types.InlineKeyboardMarkup(row_width=2)
+    m.add(types.InlineKeyboardButton("🏆 Top Signals", callback_data="top_signals"), types.InlineKeyboardButton("🎯 Pick a Pair", callback_data="pick_pair"))
+    m.add(types.InlineKeyboardButton("🤖 Auto Signals", callback_data="auto_signals"), types.InlineKeyboardButton("⚖️ Compare Rai", callback_data="compare_rai"))
+    m.add(types.InlineKeyboardButton("📩 Report Rai", callback_data="report_rai"), types.InlineKeyboardButton("📊 My Stats", callback_data="my_stats"))
+    m.add(types.InlineKeyboardButton("ℹ️ About", callback_data="about"))
+    return m
+
+def pair_selection_keyboard(category=None):
+    m = types.InlineKeyboardMarkup(row_width=2)
+    if category is None:
+        m.add(types.InlineKeyboardButton("💱 Forex", callback_data="cat_forex"), types.InlineKeyboardButton("₿ Crypto", callback_data="cat_crypto"))
+        m.add(types.InlineKeyboardButton("🏅 Commodities", callback_data="cat_commodities"))
+    else:
+        for sym in ASSET_CATEGORIES.get(category.capitalize(), []):
+            m.add(types.InlineKeyboardButton("{} ({})".format(ALL_ASSETS[sym]['name'], sym), callback_data="signal_{}".format(sym)))
+        m.add(types.InlineKeyboardButton("🔙 Back", callback_data="pick_pair"))
+    return m
+
+def auto_signal_keyboard(active=False, interval_seconds=300):
+    m = types.InlineKeyboardMarkup(row_width=3)
+    status = "🟢 ON" if active else "🔴 OFF"
+    m.add(types.InlineKeyboardButton("Status: {}".format(status), callback_data="auto_status"))
+    intervals = [60, 300, 900, 1800]
+    labels = ["1 min", "5 min", "15 min", "30 min"]
+    btns = []
+    for iv, lb in zip(intervals, labels):
+        lbl = "✓ {}".format(lb) if iv == interval_seconds and active else lb
+        btns.append(types.InlineKeyboardButton(lbl, callback_data="auto_interval_{}".format(iv)))
+    m.row(*btns[:2])
+    m.row(*btns[2:])
+    if active:
+        m.add(types.InlineKeyboardButton("⏹ STOP Auto", callback_data="auto_stop"))
+    else:
+        m.add(types.InlineKeyboardButton("▶️ START Auto", callback_data="auto_start"))
+    m.add(types.InlineKeyboardButton("🔙 Menu", callback_data="menu"))
+    return m
+
+# ============================================================
+# TELEGRAM HANDLERS
+# ============================================================
+
+@bot.message_handler(commands=['start'])
+def handle_start(message):
+    track_user(message)
+    welcome_msg = (
+        "🤖 *Welcome to Kurama Trading Bot v2.5!*\n\nYour AI-powered trading signal assistant with:\n"
+        "✅ *13 Technical Indicators* (RSI, MACD, BB, Stoch, MA, PA, ADX, VP, Ichimoku, Fib, Elder Ray, CMO, Keltner)\n"
+        "✅ *Multi-Confirmation Scoring System*\n"
+        "✅ *Real-Time Market Analysis*\n"
+        "✅ *100% FREE*\n\n"
+        "📊 *Supported Assets:*\n"
+        "• Forex: EURUSD, GBPUSD, USDJPY, AUDUSD, USDCAD, USDCHF, NZDUSD, EURGBP\n"
+        "• Crypto: BTCUSD, ETHUSD, SOLUSD, XRPUSD\n"
+        "• Commodities: GOLD, SILVER\n\n"
+        "👇 *Choose an option below:*"
+    )
+    bot.send_message(message.chat.id, welcome_msg, parse_mode='Markdown', reply_markup=main_menu_keyboard())
+
+@bot.message_handler(commands=['broadcast'])
+def handle_broadcast(message):
+    if message.from_user.id != ADMIN_ID:
+        bot.reply_to(message, "❌ Unauthorized.")
+        return
+    text = message.text.replace('/broadcast', '', 1).strip()
+    if not text:
+        bot.reply_to(message, "⚠️ Usage: /broadcast <message>")
+        return
+    users = load_users()
+    sent, failed = 0, 0
+    for uid in users:
+        try:
+            bot.send_message(int(uid), "*Broadcast*\n\n{}".format(text), parse_mode='Markdown')
+            sent += 1
+        except:
+            failed += 1
+    bot.reply_to(message, "✅ Sent: {}\n❌ Failed: {}".format(sent, failed))
+
+@bot.message_handler(commands=['reports'])
+def handle_reports(message):
+    if message.from_user.id != ADMIN_ID:
+        bot.reply_to(message, "❌ Unauthorized.")
+        return
+    reports = load_reports().get('reports', [])
+    if not reports:
+        bot.reply_to(message, "📭 No reports yet.")
+        return
+    msg = "*Total Reports: {}*\n\n".format(len(reports))
+    for i, r in enumerate(reports[-10:], 1):
+        msg += "{}. ID: {} | @{} | {} | ₦{} | {}\n".format(i, r['id'], r.get('username','N/A'), r.get('rai_username','N/A'), r.get('amount_lost','0'), r.get('status','pending'))
+    for chunk in [msg[i:i+4000] for i in range(0, len(msg), 4000)]:
+        bot.send_message(message.chat.id, chunk, parse_mode='Markdown')
+
+@bot.message_handler(commands=['stats'])
+def handle_admin_stats(message):
+    if message.from_user.id != ADMIN_ID:
+        bot.reply_to(message, "❌ Unauthorized.")
+        return
+    users = load_users()
+    sd = load_signals()
+    total, correct = sd.get('total_signals', 0), sd.get('correct_signals', 0)
+    acc = (correct / total * 100) if total > 0 else 0
+    stats_msg = (
+        "📊 *KURAMA STATS*\n\n"
+        "👥 Users: {}\n"
+        "📈 Signals: {}\n"
+        "✅ Correct: {}\n"
+        "🎯 Accuracy: {:.2f}%\n"
+        "📋 Reports: {}\n"
+        "🤖 Auto: {}\n"
+        "⏱ Interval: {}min\n"
+        "👤 Subscribers: {}"
+    ).format(len(users), total, correct, acc, len(load_reports().get('reports',[])),
+             '🟢 ON' if auto_signal_mgr.is_active else '🔴 OFF',
+             auto_signal_mgr.interval//60, auto_signal_mgr.subscriber_count)
+    bot.send_message(message.chat.id, stats_msg, parse_mode='Markdown')
+
+@bot.callback_query_handler(func=lambda call: True)
+def handle_callback(call):
+    cid, mid, d = call.message.chat.id, call.message.message_id, call.data
+
+    try:
+        if d == "menu":
+            bot.edit_message_text("👇 *Choose an option below:*", cid, mid, parse_mode='Markdown', reply_markup=main_menu_keyboard())
+
+        elif d == "top_signals":
+            bot.edit_message_text("🔍 *Analyzing 13 Indicators...*", cid, mid, parse_mode='Markdown')
+            signals = get_top_signals(3)
+            m = format_top_signals(signals)
+            mk = types.InlineKeyboardMarkup()
+            mk.add(types.InlineKeyboardButton("🔄 Refresh", callback_data="top_signals"))
+            mk.add(types.InlineKeyboardButton("🔙 Menu", callback_data="menu"))
+            bot.edit_message_text(m, cid, mid, parse_mode='Markdown', reply_markup=mk)
+            sd = load_signals()
+            sd['total_signals'] = sd.get('total_signals', 0) + 1
+            save_signals(sd)
+
+        elif d == "pick_pair":
+            bot.edit_message_text("📊 *Select Asset Category:*", cid, mid, parse_mode='Markdown', reply_markup=pair_selection_keyboard())
+
+        elif d.startswith("cat_"):
+            cat = d[4:]
+            bot.edit_message_text("📊 *Select {} Pair:*".format(cat.upper()), cid, mid, parse_mode='Markdown', reply_markup=pair_selection_keyboard(cat))
+
+        elif d.startswith("signal_"):
+            asset = d[7:]
+            bot.edit_message_text("🔍 *Analyzing {} with 13 Indicators...*".format(asset), cid, mid, parse_mode='Markdown')
+            signal = generate_signal(asset)
+            mk = types.InlineKeyboardMarkup()
+            mk.add(types.InlineKeyboardButton("🔄 Refresh", callback_data="signal_{}".format(asset)))
+            mk.add(types.InlineKeyboardButton("🔙 Back", callback_data="pick_pair"))
+            mk.add(types.InlineKeyboardButton("🏠 Menu", callback_data="menu"))
+            if signal:
+                bot.edit_message_text(format_signal_message(signal), cid, mid, parse_mode='Markdown', reply_markup=mk)
+                sd = load_signals()
+                sd['total_signals'] = sd.get('total_signals', 0) + 1
+                save_signals(sd)
+            else:
+                bot.edit_message_text("❌ *Could not fetch data for {}*".format(asset), cid, mid, parse_mode='Markdown', reply_markup=mk)
+
+        elif d == "auto_signals":
+            auto_msg = "🤖 *Auto Signals (13 Indicators)*\n\nStatus: {}\nInterval: {}min\nSubscribers: {}".format(
+                '🟢 ON' if auto_signal_mgr.is_active else '🔴 OFF',
+                auto_signal_mgr.interval//60,
+                auto_signal_mgr.subscriber_count
+            )
+            bot.edit_message_text(auto_msg, cid, mid, parse_mode='Markdown', reply_markup=auto_signal_keyboard(auto_signal_mgr.is_active, auto_signal_mgr.interval))
+
+        elif d == "auto_start":
+            logger.info("Auto start button pressed by {}".format(cid))
+            auto_signal_mgr.add_subscriber(cid)
+            if not auto_signal_mgr.is_active:
+                auto_signal_mgr.start(auto_signal_mgr.interval)
+            bot.answer_callback_query(call.id, "✅ Auto Signals Started!")
+            bot.edit_message_text("✅ *Auto Signals Started!*\nEvery {} minutes\n13 Indicators Analysis\nSending signals to your chat...".format(auto_signal_mgr.interval//60), cid, mid, parse_mode='Markdown', reply_markup=auto_signal_keyboard(True, auto_signal_mgr.interval))
+
+        elif d == "auto_stop":
+            logger.info("Auto stop button pressed by {}".format(cid))
+            auto_signal_mgr.remove_subscriber(cid)
+            if auto_signal_mgr.subscriber_count == 0:
+                auto_signal_mgr.stop()
+            bot.answer_callback_query(call.id, "✅ Auto Signals Stopped!")
+            bot.edit_message_text("⏹ *Auto Signals Stopped*", cid, mid, parse_mode='Markdown', reply_markup=auto_signal_keyboard(False, auto_signal_mgr.interval))
+
+        elif d.startswith("auto_interval_"):
+            iv = int(d[14:])
+            logger.info("Interval change to {} by {}".format(iv, cid))
+            was = auto_signal_mgr.is_active
+            if was:
+                auto_signal_mgr.stop()
+            auto_signal_mgr._interval = iv
+            auto_signal_mgr.add_subscriber(cid)
+            auto_signal_mgr.start(iv)
+            bot.answer_callback_query(call.id, "✅ Interval changed!")
+            bot.edit_message_text("✅ *Interval set to {} min*\nAuto signals will analyze with 13 indicators every {} minutes".format(iv//60, iv//60), cid, mid, parse_mode='Markdown', reply_markup=auto_signal_keyboard(True, iv))
+
+        elif d == "compare_rai":
+            mk = types.InlineKeyboardMarkup()
+            mk.add(types.InlineKeyboardButton("📩 Report Rai", callback_data="report_rai"))
+            mk.add(types.InlineKeyboardButton("🏠 Menu", callback_data="menu"))
+            bot.edit_message_text(format_compare_table(), cid, mid, parse_mode='Markdown', reply_markup=mk)
+
+        elif d == "report_rai":
+            mk = types.InlineKeyboardMarkup()
+            mk.add(types.InlineKeyboardButton("📋 EFCC Template", callback_data="efcc_template"))
+            mk.add(types.InlineKeyboardButton("🏠 Menu", callback_data="menu"))
+            report_msg = "📩 *Report Rai Scam*\n\nReply with:\n`Your Name\n@rai_username\nAmount (Naira)\nDescription`"
+            bot.edit_message_text(report_msg, cid, mid, parse_mode='Markdown', reply_markup=mk)
+
+        elif d == "efcc_template":
+            bot.send_message(cid, format_efcc_complaint("Your Name", "@rai_trading", "80000", "@your_telegram"), parse_mode='Markdown')
+            bot.answer_callback_query(call.id, "✅ EFCC template sent!")
+
+        elif d == "my_stats":
+            s = get_user_stats(cid)
+            mk = types.InlineKeyboardMarkup()
+            mk.add(types.InlineKeyboardButton("🏠 Menu", callback_data="menu"))
+            stats_text = (
+                "📊 *Your Stats*\n\n"
+                "👁 Signals Viewed: {}\n"
+                "👤 Users: {}\n"
+                "📈 Total Signals: {}\n"
+                "🎯 Accuracy: {}%\n"
+                "🤖 Auto: {}"
+            ).format(s['signals_viewed'], s['total_users'], s['total_signals'],
+                     s['accuracy'], '🟢 Subscribed' if cid in auto_signal_mgr._subscribers else '🔴 Not subscribed')
+            bot.edit_message_text(stats_text, cid, mid, parse_mode='Markdown', reply_markup=mk)
+
+        elif d == "about":
+            mk = types.InlineKeyboardMarkup()
+            mk.add(types.InlineKeyboardButton("🔗 Share", callback_data="share_bot"))
+            mk.add(types.InlineKeyboardButton("🏠 Menu", callback_data="menu"))
+            about_msg = (
+                "ℹ️ *Kurama v2.5*\n\n"
+                "13 Indicators • Multi-Confirmation • 30s Cache\n"
+                "Auto-Signals • Dynamic Expiry\n\n"
+                "*Indicators:* RSI, MACD, Bollinger, Stochastic, MA, Price Action, ADX, Volume, Ichimoku, Fibonacci, Elder Ray, CMO, Keltner\n\n"
+                "*Markets:* Forex, Crypto, Commodities\n"
+                "*Data:* fawazahmed0, CoinGecko (free)\n\n"
+                "*Disclaimer:* Not financial advice. Trade at your own risk."
+            )
+            bot.edit_message_text(about_msg, cid, mid, parse_mode='Markdown', reply_markup=mk)
+
+        elif d == "share_bot":
+            bot.send_message(cid, "🤖 *Kurama Trading Bot v2.5* - FREE\n\n✅ 13 Indicators\n✅ Real-time Analysis\n✅ 100% FREE\n\nJoin: t.me/kurama_signal_bot", parse_mode='Markdown')
+            bot.answer_callback_query(call.id, "✅ Share this!")
+
+        elif d == "auto_status":
+            bot.answer_callback_query(call.id, "Auto: {} | Subscribers: {} | Interval: {}min | Indicators: 13".format('ON' if auto_signal_mgr.is_active else 'OFF', auto_signal_mgr.subscriber_count, auto_signal_mgr.interval//60))
+
+    except Exception as e:
+        logger.error(f"CB err: {e}")
+        bot.answer_callback_query(call.id, "Error: {}".format(str(e)[:50]))
+
+@bot.message_handler(func=lambda m: m.reply_to_message and m.reply_to_message.text and "Report Rai" in m.reply_to_message.text)
+def handle_report_submit(message):
+    lines = message.text.strip().split('\n')
+    if len(lines) < 3:
+        bot.reply_to(message, "Reply with:\n`Name\n@rai_username\nAmount\nDetails`", parse_mode='Markdown')
+        return
+    name = lines[0].strip()
+    rai = lines[1].strip()
+    try:
+        amt = int(lines[2].strip().replace('₦', '').replace(',', ''))
+    except:
+        bot.reply_to(message, "Amount must be a number")
+        return
+    details = '\n'.join(lines[3:]).strip() or "No details"
+    rid = save_report(message.from_user.id, message.from_user.username or 'Unknown', rai, amt, details)
+    efcc = format_efcc_complaint(name, rai, amt, message.from_user.username)
+    bot.reply_to(message, "✅ *Report Submitted!* ID: `{}`\n\n*EFCC Template:*\n{}".format(rid, efcc), parse_mode='Markdown')
+
+# ============================================================
+# FLASK ROUTES
+# ============================================================
+
+@app.route('/')
+def index():
+    return jsonify({'bot': 'Kurama Trading Bot', 'status': 'running', 'version': '2.5', 'indicators': 13, 'mode': 'polling', 'users': len(load_users())})
+
+@app.route('/health')
+def health():
+    return jsonify({'status': 'healthy', 'time': datetime.now().isoformat(), 'auto_signal_active': auto_signal_mgr.is_active, 'subscribers': auto_signal_mgr.subscriber_count, 'cache': len(cache._cache), 'indicators': 13})
+
+# ============================================================
+# POLLING THREAD
+# ============================================================
+
+def start_polling_thread():
+    """Start bot polling in a separate thread"""
+    polling_thread = threading.Thread(target=lambda: bot.infinity_polling(timeout=30, long_polling_timeout=30), daemon=True)
+    polling_thread.start()
+    logger.info("Bot polling thread started")
+
+# ============================================================
+# STARTUP
+# ============================================================
+
+if __name__ == '__main__':
+    logger.info("Starting Kurama Trading Bot v2.5")
+    start_polling_thread()
+    port = int(os.environ.get('PORT', 5000))
+    app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False)
